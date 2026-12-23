@@ -294,6 +294,7 @@ struct BlobInterpolationData_t
 
 typedef CUtlVector< BlobInterpolationData_t > BlobInterpolationDataVector_t;
 
-void PaintBlobUpdate( const PaintBlobVector_t& blobList );
+// Consumes the temporary list collected from all streams, reordering it in place.
+void PaintBlobUpdate( PaintBlobVector_t& blobList );
 
 #endif //PAINT_BLOBS_SHARED_H

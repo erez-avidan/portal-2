@@ -4,6 +4,7 @@
 
 #include "cbase.h"
 
+#include <algorithm>
 #include <functional>
 
 #include "paint_database.h"
@@ -413,22 +414,120 @@ inline int AscendingPaintLocationCompare( const PaintLocationData_t* a, const Pa
 
 
 ConVar paint_location_distance_threshold_square("paint_location_distance_threshold_square", "25");
+static bool IsRepeatedPaint( const PaintLocationData_t &a, const PaintLocationData_t &b, float thresholdSqr )
+{
+	return a.hBrushEntity == b.hBrushEntity && a.type == b.type && a.location.DistToSqr( b.location ) < thresholdSqr;
+}
+
+struct PaintAxisEntry_t
+{
+	float coordinate;
+	int slot;
+
+	bool operator<( const PaintAxisEntry_t &other ) const { return coordinate < other.coordinate; }
+};
+
+static void RemovePaintMatches( PaintLocationVector_t &dataList, int i, float thresholdSqr )
+{
+	const PaintLocationData_t data = dataList[i];
+	for ( int j = i + 1; j < dataList.Count(); )
+	{
+		if ( IsRepeatedPaint( data, dataList[j], thresholdSqr ) )
+			dataList.FastRemove( j );
+		else
+			++j;
+	}
+}
+
 static void RemoveRepeatedPaintData( PaintLocationVector_t& dataList )
 {
-	const float DistThresholdSqr = paint_location_distance_threshold_square.GetFloat();
-	for ( int i=0; i< dataList.Count(); ++i )
+	const float thresholdSqr = paint_location_distance_threshold_square.GetFloat();
+	if ( dataList.Count() < 2 || !( thresholdSqr > 0 ) )
+		return;
+
+	// One linear pass often collapses a whole cluster before we need an index.
+	RemovePaintMatches( dataList, 0, thresholdSqr );
+	const int count = dataList.Count();
+	int axis = -1;
+	if ( count >= 128 )
 	{
-		PaintLocationData_t data = dataList[i];
-		for ( int j=i+1; j<dataList.Count(); )
+		Vector mins = dataList[0].location, maxs = mins;
+		int i;
+		for ( i = 0; i < count; ++i )
 		{
-			if ( data.hBrushEntity == dataList[j].hBrushEntity && data.type == dataList[j].type && data.location.DistToSqr( dataList[j].location ) < DistThresholdSqr )
+			const Vector &pos = dataList[i].location;
+			if ( !pos.IsValid() )
+				break;
+			mins = VectorMin( mins, pos );
+			maxs = VectorMax( maxs, pos );
+		}
+		if ( i == count )
+		{
+			Vector span = maxs - mins;
+			int widest = span.x > span.y ? 0 : 1;
+			if ( span.z > span[widest] )
+				widest = 2;
+			if ( span[widest] * span[widest] > 64.f * thresholdSqr )
+				axis = widest;
+		}
+	}
+
+	if ( axis < 0 )
+	{
+		for ( int i = 1; i < dataList.Count(); ++i )
+			RemovePaintMatches( dataList, i, thresholdSqr );
+		return;
+	}
+
+	// Keep the spatial index separate: paint order affects both overlapping
+	// colors and which splat survives a chain of near neighbors.
+	CUtlVector<PaintAxisEntry_t> entries;
+	CUtlVector<int> entryForSlot;
+	entries.EnsureCount( count );
+	entryForSlot.EnsureCount( count );
+	for ( int i = 0; i < count; ++i )
+	{
+		entries[i].coordinate = dataList[i].location[axis];
+		entries[i].slot = i;
+	}
+	std::sort( entries.Base(), entries.Base() + count );
+	for ( int i = 0; i < count; ++i )
+		entryForSlot[entries[i].slot] = i;
+
+	CUtlVector<int> matches;
+	for ( int i = 1; i < dataList.Count(); ++i )
+	{
+		matches.RemoveAll();
+		const int center = entryForSlot[i];
+		for ( int step = -1; step <= 1; step += 2 )
+		{
+			for ( int k = center + step; k >= 0 && k < count; k += step )
 			{
+				float delta = entries[k].coordinate - entries[center].coordinate;
+				if ( delta * delta >= thresholdSqr )
+					break;
+				int j = entries[k].slot;
+				if ( j > i && IsRepeatedPaint( dataList[i], dataList[j], thresholdSqr ) )
+					matches.AddToTail( j );
+			}
+		}
+
+		// Replay FastRemove in the original slot order. A swapped-in tail
+		// can itself match, so recheck it before moving to the next slot.
+		if ( matches.Count() > 1 )
+			std::sort( matches.Base(), matches.Base() + matches.Count() );
+		for ( int m = 0; m < matches.Count() && matches[m] < dataList.Count(); ++m )
+		{
+			const int j = matches[m];
+			do
+			{
+				entries[entryForSlot[j]].slot = -1;
 				dataList.FastRemove( j );
-			}
-			else
-			{
-				++j;
-			}
+				if ( j == dataList.Count() )
+					break;
+				entryForSlot[j] = entryForSlot[dataList.Count()];
+				entries[entryForSlot[j]].slot = j;
+			} while ( IsRepeatedPaint( dataList[i], dataList[j], thresholdSqr ) );
 		}
 	}
 }

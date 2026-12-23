@@ -1316,27 +1316,6 @@ struct BlobInAir_t : std::unary_function< CPaintBlob*, bool >
 };
 
 
-void SplitBlobsIntoMovementGroup( PaintBlobVector_t& blobs, PaintBlobVector_t& blobsInBeam, PaintBlobVector_t& blobsInAir, PaintBlobVector_t& blobsInStreak )
-{
-	// split blobs in beam
-	CPaintBlob** begin = blobs.Base();
-	CPaintBlob** end = begin + blobs.Count();
-	CPaintBlob** middle = std::partition( begin, end, BlobInBeam_t() );
-
-	int numBlobsInBeam = middle - begin;
-	blobsInBeam.CopyArray( begin, numBlobsInBeam );
-
-	// split blobs in air
-	begin = middle;
-	middle = std::partition( begin, end, BlobInAir_t() );
-	int numBlobsInAir = middle - begin;
-	blobsInAir.CopyArray( begin, numBlobsInAir );
-
-	int numBlobsInStreak = end - middle;
-	blobsInStreak.CopyArray( middle, numBlobsInStreak );
-}
-
-
 class BlobsInBeamUpdate_SIMD
 {
 public:
@@ -1808,14 +1787,13 @@ private:
 class BlobsInAirUpdate_SIMD
 {
 public:
-	BlobsInAirUpdate_SIMD( const PaintBlobVector_t& blobs )
+	BlobsInAirUpdate_SIMD( CPaintBlob *const *blobs, int numBlobs )
 	{
-		if ( blobs.Count() == 0 )
+		if ( numBlobs == 0 )
 			return;
 
 		m_flDeltaTime = gpGlobals->curtime - blobs[0]->GetLastUpdateTime();
 
-		int numBlobs = blobs.Count();
 		m_data.EnsureCount( numBlobs );
 		for ( int i=0; i<numBlobs; ++i )
 		{
@@ -1957,14 +1935,13 @@ private:
 class BlobsInStreakUpdate_SIMD
 {
 public:
-	BlobsInStreakUpdate_SIMD( const PaintBlobVector_t& blobs )
+	BlobsInStreakUpdate_SIMD( CPaintBlob *const *blobs, int numBlobs )
 	{
-		if ( blobs.Count() == 0 )
+		if ( numBlobs == 0 )
 			return;
 
 		m_flDeltaTime = gpGlobals->curtime - blobs[0]->GetLastUpdateTime();
 
-		int numBlobs = blobs.Count();
 		m_data.EnsureCount( numBlobs );
 		for ( int i=0; i<numBlobs; ++i )
 		{
@@ -2071,13 +2048,42 @@ private:
 };
 
 
-void PaintBlobUpdate( const PaintBlobVector_t& blobList )
+static void UpdatePaintBlobCollisions( CPaintBlob *const *blobs, int numBlobs )
+{
+	for ( int i=0; i<numBlobs; ++i )
+	{
+		CBasePaintBlob *pBlob = blobs[i];
+
+		if ( pBlob->ShouldDeleteThis() )
+			continue;
+
+		float updateDeltaTime = gpGlobals->curtime - pBlob->GetLastUpdateTime();
+		const Vector& vecEndPos = pBlob->GetTempEndPosition();
+		Vector vecEndVelocity = pBlob->GetTempEndVelocity();
+
+		// Exit early if the blob isn't moving
+		if( pBlob->GetPosition() == vecEndPos )
+		{
+			continue;
+		}
+
+		pBlob->UpdateBlobCollision( updateDeltaTime, vecEndPos, vecEndVelocity );
+		if ( pBlob->ShouldDeleteThis() )
+		{
+			continue;
+		}
+
+		pBlob->UpdateBlobPostCollision( updateDeltaTime );
+	}
+}
+
+
+void PaintBlobUpdate( PaintBlobVector_t& blobList )
 {
 	if ( blobList.Count() == 0 )
 		return;
 
-	PaintBlobVector_t firstPass;
-	firstPass.EnsureCount( blobList.Count() );
+	// Compact eligible blobs into the manager's scratch list.
 	int nFirstPassCount = 0;
 	for ( int i=0; i<blobList.Count(); ++i )
 	{
@@ -2103,33 +2109,24 @@ void PaintBlobUpdate( const PaintBlobVector_t& blobList )
 			}
 		}
 
-		firstPass[ nFirstPassCount ] = pBlob;
+		blobList[ nFirstPassCount ] = pBlob;
 		++nFirstPassCount;
 	}
-	firstPass.RemoveMultipleFromTail( blobList.Count() - nFirstPassCount );
+	blobList.RemoveMultipleFromTail( blobList.Count() - nFirstPassCount );
 
 	if ( nFirstPassCount == 0 )
 		return;
 
-	PaintBlobVector_t blobsInBeam;
-	PaintBlobVector_t blobsInAir;
-	PaintBlobVector_t blobsInStreak;
-	SplitBlobsIntoMovementGroup( firstPass, blobsInBeam, blobsInAir, blobsInStreak );
-	// do SIMD update here
-	BlobsInAirUpdate_SIMD blobAirSIMD( blobsInAir );
-	BlobsInStreakUpdate_SIMD blobStreakSIMD( blobsInStreak );
+	// Partition once into contiguous beam, air and streak ranges. Only beam
+	// exceptions need separate storage since they collide in beam traversal order.
+	CPaintBlob **begin = blobList.Base();
+	CPaintBlob **end = begin + nFirstPassCount;
+	CPaintBlob **air = std::partition( begin, end, BlobInBeam_t() );
+	CPaintBlob **streak = std::partition( air, end, BlobInAir_t() );
+	BlobsInAirUpdate_SIMD blobAirSIMD( air, streak - air );
+	BlobsInStreakUpdate_SIMD blobStreakSIMD( streak, end - streak );
 
-
-	int nSecondPassCount = 0;
-	PaintBlobVector_t secondPass;
-	secondPass.EnsureCount( firstPass.Count() );
-
-	V_memcpy( secondPass.Base(), blobsInAir.Base(), blobsInAir.Count() * sizeof( CBasePaintBlob* ) );
-	nSecondPassCount += blobsInAir.Count();
-	V_memcpy( secondPass.Base() + nSecondPassCount, blobsInStreak.Base(), blobsInStreak.Count() * sizeof( CBasePaintBlob* ) );
-	nSecondPassCount += blobsInStreak.Count();
-
-
+	PaintBlobVector_t beamCollisions;
 	int totalBlobsInBeams = 0;
 	for( int i = 0; i < ITriggerTractorBeamAutoList::AutoList().Count(); ++i )
 	{
@@ -2219,8 +2216,7 @@ void PaintBlobUpdate( const PaintBlobVector_t& blobList )
 
 			if ( flFractionOnLine < 0.f || flFractionOnLine > 1.f )
 			{
-				secondPass[nSecondPassCount] = pBlob;
-				++nSecondPassCount;
+				beamCollisions.AddToTail( pBlob );
 				continue;
 			}
 
@@ -2231,8 +2227,7 @@ void PaintBlobUpdate( const PaintBlobVector_t& blobList )
 				if ( flFractionOnLine >= badSection.first && flFractionOnLine <= badSection.second )
 				{
 					bIsInBadSection = true;
-					secondPass[nSecondPassCount] = pBlob;
-					++nSecondPassCount;
+					beamCollisions.AddToTail( pBlob );
 					break;
 				}
 			}
@@ -2246,42 +2241,18 @@ void PaintBlobUpdate( const PaintBlobVector_t& blobList )
 		}
 	} // end for this beam
 
-	AssertMsg( totalBlobsInBeams == blobsInBeam.Count(), "Blobs are in bad beam state\n");
+	AssertMsg( totalBlobsInBeams == air - begin, "Blobs are in bad beam state\n");
 
 
-	// do collision
+	// Keep collision order and the original model-cache lock scope.
 	MDLCACHE_CRITICAL_SECTION_( g_pMDLCache );
-	for ( int i=0; i<nSecondPassCount; ++i )
-	{
-		CBasePaintBlob *pBlob = secondPass[i];
-
-		if ( pBlob->ShouldDeleteThis() )
-			continue;
-
-		float updateDeltaTime = gpGlobals->curtime - pBlob->GetLastUpdateTime();
-		const Vector& vecEndPos = pBlob->GetTempEndPosition();
-		Vector vecEndVelocity = pBlob->GetTempEndVelocity();
-
-		// Exit early if the blob isn't moving
-		if( pBlob->GetPosition() == vecEndPos )
-		{
-			continue;
-		}
-
-		pBlob->UpdateBlobCollision( updateDeltaTime, vecEndPos, vecEndVelocity );
-		if ( pBlob->ShouldDeleteThis() )
-		{
-			continue;
-		}
-
-		pBlob->UpdateBlobPostCollision( updateDeltaTime );
-	}
-
+	UpdatePaintBlobCollisions( air, end - air );
+	UpdatePaintBlobCollisions( beamCollisions.Base(), beamCollisions.Count() );
 
 	// update time for blobs that get in first pass
 	for ( int i=0; i<nFirstPassCount; ++i )
 	{
-		CBasePaintBlob *pBlob = firstPass[i];
+		CBasePaintBlob *pBlob = blobList[i];
 
 		pBlob->SetLastUpdateTime( gpGlobals->curtime );
 	}

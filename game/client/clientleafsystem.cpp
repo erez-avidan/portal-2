@@ -207,6 +207,7 @@ private:
 		CClientAlphaProperty *m_pAlphaProperty;
 		int					m_EnumCount;				// Have I been added to a particular shadow yet?
 		int					m_nRenderFrame;
+		int					m_nDirtyIndex;			// Valid only while HASCHANGED is set.
 		unsigned short		m_FirstShadow;				// The first shadow caster that cast on it
 		unsigned short		m_LeafList;					// What leafs is it in?
 		short				m_Area;						// -1 if the renderable spans multiple areas.
@@ -771,6 +772,9 @@ void CClientLeafSystem::RecomputeRenderableLeaves()
 		*/
 
 		m_DirtyRenderables.RemoveMultiple( 0, nDirty );
+		// Changes queued during recomputation just shifted to the front.
+		for ( i = 0; i < m_DirtyRenderables.Count(); ++i )
+			m_Renderables[m_DirtyRenderables[i]].m_nDirtyIndex = i;
 	}
 }
 
@@ -1095,13 +1099,11 @@ void CClientLeafSystem::RemoveRenderable( ClientRenderHandle_t handle )
 	// Remove the renderable from the dirty list
 	if ( nFlags & RENDER_FLAGS_HASCHANGED )
 	{
-		// NOTE: This isn't particularly fast (linear search),
-		// but I'm assuming it's an unusual case where we remove 
-		// renderables that are changing or that m_DirtyRenderables usually
-		// only has a couple entries
-		int i = m_DirtyRenderables.Find( handle );
-		Assert( i != m_DirtyRenderables.InvalidIndex() );
-		m_DirtyRenderables.FastRemove( i ); 
+		const int i = m_Renderables[handle].m_nDirtyIndex;
+		Assert( m_DirtyRenderables[i] == handle );
+		m_DirtyRenderables.FastRemove( i );
+		if ( i < m_DirtyRenderables.Count() )
+			m_Renderables[m_DirtyRenderables[i]].m_nDirtyIndex = i;
 	}
 
 	if ( IsRenderingWithViewModels( handle ) )
@@ -1671,7 +1673,7 @@ void CClientLeafSystem::RenderableChanged( ClientRenderHandle_t handle )
 	if ( ( info.m_Flags & RENDER_FLAGS_HASCHANGED ) == 0 )
 	{
 		info.m_Flags |= RENDER_FLAGS_HASCHANGED;
-		m_DirtyRenderables.AddToTail( handle );
+		info.m_nDirtyIndex = m_DirtyRenderables.AddToTail( handle );
 	}
 //#if _DEBUG
 	else
@@ -1690,7 +1692,7 @@ void CClientLeafSystem::RenderableChanged( ClientRenderHandle_t handle )
 			Warning( "------------------------------------------------------------\n" );
 		}
 		// It had better be in the list
-		Assert( m_DirtyRenderables.Find( handle ) != m_DirtyRenderables.InvalidIndex() );
+		Assert( m_DirtyRenderables[info.m_nDirtyIndex] == handle );
 	}
 //#endif
 }
