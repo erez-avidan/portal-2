@@ -207,6 +207,7 @@ private:
 		CClientAlphaProperty *m_pAlphaProperty;
 		int					m_EnumCount;				// Have I been added to a particular shadow yet?
 		int					m_nRenderFrame;
+		int					m_nDirtyIndex;			// Valid only while HASCHANGED is set.
 		unsigned short		m_FirstShadow;				// The first shadow caster that cast on it
 		unsigned short		m_LeafList;					// What leafs is it in?
 		short				m_Area;						// -1 if the renderable spans multiple areas.
@@ -771,6 +772,9 @@ void CClientLeafSystem::RecomputeRenderableLeaves()
 		*/
 
 		m_DirtyRenderables.RemoveMultiple( 0, nDirty );
+		// Changes queued during recomputation just shifted to the front.
+		for ( i = 0; i < m_DirtyRenderables.Count(); ++i )
+			m_Renderables[m_DirtyRenderables[i]].m_nDirtyIndex = i;
 	}
 }
 
@@ -1095,13 +1099,11 @@ void CClientLeafSystem::RemoveRenderable( ClientRenderHandle_t handle )
 	// Remove the renderable from the dirty list
 	if ( nFlags & RENDER_FLAGS_HASCHANGED )
 	{
-		// NOTE: This isn't particularly fast (linear search),
-		// but I'm assuming it's an unusual case where we remove 
-		// renderables that are changing or that m_DirtyRenderables usually
-		// only has a couple entries
-		int i = m_DirtyRenderables.Find( handle );
-		Assert( i != m_DirtyRenderables.InvalidIndex() );
-		m_DirtyRenderables.FastRemove( i ); 
+		const int i = m_Renderables[handle].m_nDirtyIndex;
+		Assert( m_DirtyRenderables[i] == handle );
+		m_DirtyRenderables.FastRemove( i );
+		if ( i < m_DirtyRenderables.Count() )
+			m_Renderables[m_DirtyRenderables[i]].m_nDirtyIndex = i;
 	}
 
 	if ( IsRenderingWithViewModels( handle ) )
@@ -1671,7 +1673,7 @@ void CClientLeafSystem::RenderableChanged( ClientRenderHandle_t handle )
 	if ( ( info.m_Flags & RENDER_FLAGS_HASCHANGED ) == 0 )
 	{
 		info.m_Flags |= RENDER_FLAGS_HASCHANGED;
-		m_DirtyRenderables.AddToTail( handle );
+		info.m_nDirtyIndex = m_DirtyRenderables.AddToTail( handle );
 	}
 //#if _DEBUG
 	else
@@ -1690,7 +1692,7 @@ void CClientLeafSystem::RenderableChanged( ClientRenderHandle_t handle )
 			Warning( "------------------------------------------------------------\n" );
 		}
 		// It had better be in the list
-		Assert( m_DirtyRenderables.Find( handle ) != m_DirtyRenderables.InvalidIndex() );
+		Assert( m_DirtyRenderables[info.m_nDirtyIndex] == handle );
 	}
 //#endif
 }
@@ -1848,6 +1850,80 @@ void CClientLeafSystem::CollateViewModelRenderables( CViewModelRenderablesList *
 }
 
 
+enum { TRANSLUCENT_INSERTION_LIMIT = 16 };
+
+struct TranslucentSortItem_t
+{
+	float depth;
+	CClientRenderablesList::CEntry entry;
+};
+
+static inline void InsertTranslucentRun( CClientRenderablesList::CEntry *entries, float *depths,
+	int count, int stride )
+{
+	// Insertion sort also preserves the original comparison behavior for NaNs.
+	for ( int i = stride; i < count * stride; i += stride )
+	{
+		if ( !( depths[i - stride] > depths[i] ) )
+			continue;
+		const float depth = depths[i];
+		const CClientRenderablesList::CEntry entry = entries[i];
+		int j = i;
+		do
+		{
+			entries[j] = entries[j - stride];
+			depths[j] = depths[j - stride];
+			j -= stride;
+		} while ( j > 0 && depths[j - stride] > depth );
+		entries[j] = entry;
+		depths[j] = depth;
+	}
+}
+
+
+// Each original H-sort pass stably sorted just the slots 0, stride, 2*stride...
+// Reproduce all three passes because earlier passes affect equal-depth draw order.
+static void SortTranslucentRun( CClientRenderablesList::CEntry *entries, float *depths,
+	int count, int stride, TranslucentSortItem_t *scratch )
+{
+	if ( count <= TRANSLUCENT_INSERTION_LIMIT )
+	{
+		InsertTranslucentRun( entries, depths, count, stride );
+		return;
+	}
+
+	const int leftCount = count / 2;
+	const int mid = leftCount * stride;
+	SortTranslucentRun( entries, depths, leftCount, stride, scratch );
+	SortTranslucentRun( entries + mid, depths + mid, count - leftCount, stride, scratch );
+	if ( depths[mid - stride] <= depths[mid] )
+		return;
+
+	// Only the left run needs a copy. The output cannot overtake the right run.
+	for ( int i = 0; i < leftCount; ++i )
+	{
+		scratch[i].depth = depths[i * stride];
+		scratch[i].entry = entries[i * stride];
+	}
+	int left = 0, right = mid;
+	for ( int out = 0; left < leftCount; out += stride )
+	{
+		if ( right < count * stride && depths[right] < scratch[left].depth )
+		{
+			depths[out] = depths[right];
+			entries[out] = entries[right];
+			right += stride;
+		}
+		else
+		{
+			depths[out] = scratch[left].depth;
+			entries[out] = scratch[left].entry;
+			++left;
+		}
+	}
+}
+
+
 //-----------------------------------------------------------------------------
 // Sort entities in a back-to-front ordering
 //-----------------------------------------------------------------------------
@@ -1858,7 +1934,9 @@ void CClientLeafSystem::SortEntities( const Vector &vecRenderOrigin, const Vecto
 	if ( nEntities <= 1 )
 		return;
 
-	float dists[CClientRenderablesList::MAX_GROUP_ENTITIES];
+	float localDepths[TRANSLUCENT_INSERTION_LIMIT];
+	float *dists = nEntities <= TRANSLUCENT_INSERTION_LIMIT ? localDepths : (float *)stackalloc( nEntities * sizeof( float ) );
+	bool sorted = true;
 
 	// First get a distance for each entity.
 	int i;
@@ -1873,33 +1951,32 @@ void CClientLeafSystem::SortEntities( const Vector &vecRenderOrigin, const Vecto
 		// Compute distance...
 		VectorSubtract( boxcenter, vecRenderOrigin, delta );
 		dists[i] = DotProduct( delta, vecRenderForward );
+		if ( i && !( dists[i - 1] <= dists[i] ) )
+			sorted = false;
 	}
 
-	// H-sort.
-	int stepSize = 4;
-	while( stepSize )
+	if ( !sorted )
 	{
-		int end = nEntities - stepSize;
-		for( i=0; i < end; i += stepSize )
+		bool useMerge = nEntities > TRANSLUCENT_INSERTION_LIMIT;
+		for ( i = 0; useMerge && i < nEntities; ++i )
+			useMerge = IsFinite( dists[i] );
+
+		if ( useMerge )
 		{
-			if( dists[i] > dists[i+stepSize] )
-			{
-				V_swap( pEntities[i], pEntities[i+stepSize] );
-				V_swap( dists[i], dists[i+stepSize] );
-
-				if( i == 0 )
-				{
-					i = -stepSize;
-				}
-				else
-				{
-					i -= stepSize << 1;
-				}
-			}
+			CUtlVectorFixedGrowable<TranslucentSortItem_t, 64> scratch;
+			scratch.EnsureCount( nEntities / 2 );
+			for ( int stride = 4; stride > 0; stride >>= 1 )
+				SortTranslucentRun( pEntities, dists, ( nEntities + stride - 1 ) / stride, stride, scratch.Base() );
 		}
-
-		stepSize >>= 1;
+		else
+		{
+			InsertTranslucentRun( pEntities, dists, ( nEntities + 3 ) / 4, 4 );
+			InsertTranslucentRun( pEntities, dists, ( nEntities + 1 ) / 2, 2 );
+			InsertTranslucentRun( pEntities, dists, nEntities, 1 );
+		}
 	}
+	if ( dists != localDepths )
+		stackfree( dists );
 }
 
 
