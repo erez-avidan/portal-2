@@ -602,6 +602,25 @@ public:
 };
 
 
+// Stop at the packet limit even when a whole frame shares one brush and type.
+// Accumulate in wire order so center rounding and short offsets stay unchanged.
+static int GatherPaintPacket( PaintLocationConstIter first, PaintLocationConstIter end,
+	CBaseEntity *pBrushEntity, int capacity, Vector &center )
+{
+	int count = 0;
+	center.Init();
+	do
+	{
+		center += first[count].location;
+		++count;
+	} while ( count < capacity && first + count != end &&
+		first[count].type == first->type && first[count].hBrushEntity == pBrushEntity );
+
+	center *= 1.0f / count;
+	return count;
+}
+
+
 void CPaintDatabase::PreClientUpdate()
 {
 	VPROF_BUDGET( "CPaintDatabase::PreClientUpdate", VPROF_BUDGETGROUP_PAINT );
@@ -611,6 +630,8 @@ void CPaintDatabase::PreClientUpdate()
 	}
 
 	int count = m_PaintThisFrame.Count();
+	if ( count == 0 )
+		return;
 
 	if ( count > 1 )
 	{
@@ -706,27 +727,11 @@ void CPaintDatabase::PreClientUpdate()
 		const int SIZEOF_PAINT_ENTITY_MSG_HEADER = SIZEOF_FLOAT_PAINT_RADIUS_AND_ALPHA + SIZEOF_COLOR_INDEX_AND_LOCATION_COUNT + SIZEOF_BRUSH_HANDLE; 
 		const int SIZE_OF_PAINT_ENTITY_MSG_BODY = MAX_USER_MSG_DATA - SIZEOF_PAINT_ENTITY_MSG_HEADER;
 
-		PaintLocationConstIter firstDifferent = currentLocation;
-		for( ; firstDifferent != cend; ++firstDifferent )
-		{
-			if( firstDifferent->hBrushEntity != pBrushEntity || firstDifferent->type != powerType )
-				break;
-		}
-	
-		const int paintLocationCount = MIN( firstDifferent - currentLocation, (SIZE_OF_PAINT_ENTITY_MSG_BODY - SIZEOF_FLOAT_PAINT_POSITION) / SIZEOF_SHORT_PAINT_POSITION );
-
-		// Write the number of locations in this message
-		// Note: User message data size is capped at 255, so a byte is sufficient.
+		const int capacity = ( SIZE_OF_PAINT_ENTITY_MSG_BODY - SIZEOF_FLOAT_PAINT_POSITION ) / SIZEOF_SHORT_PAINT_POSITION;
+		COMPILE_TIME_ASSERT( capacity > 0 && capacity <= 255 );
+		Vector center;
+		const int paintLocationCount = GatherPaintPacket( currentLocation, cend, pBrushEntity, capacity, center );
 		WRITE_BYTE( paintLocationCount );
-
-		// Compute the center point of all the locations in this message
-		Vector center( 0, 0, 0 );
-		for( int j = 0; j < paintLocationCount; ++j )
-		{
-			center += currentLocation[j].location;
-		}
-
-		center *= 1.0f / paintLocationCount;
 
 		// Write the center point
 		WRITE_FLOAT( center.x );

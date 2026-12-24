@@ -1850,6 +1850,80 @@ void CClientLeafSystem::CollateViewModelRenderables( CViewModelRenderablesList *
 }
 
 
+enum { TRANSLUCENT_INSERTION_LIMIT = 16 };
+
+struct TranslucentSortItem_t
+{
+	float depth;
+	CClientRenderablesList::CEntry entry;
+};
+
+static inline void InsertTranslucentRun( CClientRenderablesList::CEntry *entries, float *depths,
+	int count, int stride )
+{
+	// Insertion sort also preserves the original comparison behavior for NaNs.
+	for ( int i = stride; i < count * stride; i += stride )
+	{
+		if ( !( depths[i - stride] > depths[i] ) )
+			continue;
+		const float depth = depths[i];
+		const CClientRenderablesList::CEntry entry = entries[i];
+		int j = i;
+		do
+		{
+			entries[j] = entries[j - stride];
+			depths[j] = depths[j - stride];
+			j -= stride;
+		} while ( j > 0 && depths[j - stride] > depth );
+		entries[j] = entry;
+		depths[j] = depth;
+	}
+}
+
+
+// Each original H-sort pass stably sorted just the slots 0, stride, 2*stride...
+// Reproduce all three passes because earlier passes affect equal-depth draw order.
+static void SortTranslucentRun( CClientRenderablesList::CEntry *entries, float *depths,
+	int count, int stride, TranslucentSortItem_t *scratch )
+{
+	if ( count <= TRANSLUCENT_INSERTION_LIMIT )
+	{
+		InsertTranslucentRun( entries, depths, count, stride );
+		return;
+	}
+
+	const int leftCount = count / 2;
+	const int mid = leftCount * stride;
+	SortTranslucentRun( entries, depths, leftCount, stride, scratch );
+	SortTranslucentRun( entries + mid, depths + mid, count - leftCount, stride, scratch );
+	if ( depths[mid - stride] <= depths[mid] )
+		return;
+
+	// Only the left run needs a copy. The output cannot overtake the right run.
+	for ( int i = 0; i < leftCount; ++i )
+	{
+		scratch[i].depth = depths[i * stride];
+		scratch[i].entry = entries[i * stride];
+	}
+	int left = 0, right = mid;
+	for ( int out = 0; left < leftCount; out += stride )
+	{
+		if ( right < count * stride && depths[right] < scratch[left].depth )
+		{
+			depths[out] = depths[right];
+			entries[out] = entries[right];
+			right += stride;
+		}
+		else
+		{
+			depths[out] = scratch[left].depth;
+			entries[out] = scratch[left].entry;
+			++left;
+		}
+	}
+}
+
+
 //-----------------------------------------------------------------------------
 // Sort entities in a back-to-front ordering
 //-----------------------------------------------------------------------------
@@ -1860,7 +1934,9 @@ void CClientLeafSystem::SortEntities( const Vector &vecRenderOrigin, const Vecto
 	if ( nEntities <= 1 )
 		return;
 
-	float dists[CClientRenderablesList::MAX_GROUP_ENTITIES];
+	float localDepths[TRANSLUCENT_INSERTION_LIMIT];
+	float *dists = nEntities <= TRANSLUCENT_INSERTION_LIMIT ? localDepths : (float *)stackalloc( nEntities * sizeof( float ) );
+	bool sorted = true;
 
 	// First get a distance for each entity.
 	int i;
@@ -1875,33 +1951,32 @@ void CClientLeafSystem::SortEntities( const Vector &vecRenderOrigin, const Vecto
 		// Compute distance...
 		VectorSubtract( boxcenter, vecRenderOrigin, delta );
 		dists[i] = DotProduct( delta, vecRenderForward );
+		if ( i && !( dists[i - 1] <= dists[i] ) )
+			sorted = false;
 	}
 
-	// H-sort.
-	int stepSize = 4;
-	while( stepSize )
+	if ( !sorted )
 	{
-		int end = nEntities - stepSize;
-		for( i=0; i < end; i += stepSize )
+		bool useMerge = nEntities > TRANSLUCENT_INSERTION_LIMIT;
+		for ( i = 0; useMerge && i < nEntities; ++i )
+			useMerge = IsFinite( dists[i] );
+
+		if ( useMerge )
 		{
-			if( dists[i] > dists[i+stepSize] )
-			{
-				V_swap( pEntities[i], pEntities[i+stepSize] );
-				V_swap( dists[i], dists[i+stepSize] );
-
-				if( i == 0 )
-				{
-					i = -stepSize;
-				}
-				else
-				{
-					i -= stepSize << 1;
-				}
-			}
+			CUtlVectorFixedGrowable<TranslucentSortItem_t, 64> scratch;
+			scratch.EnsureCount( nEntities / 2 );
+			for ( int stride = 4; stride > 0; stride >>= 1 )
+				SortTranslucentRun( pEntities, dists, ( nEntities + stride - 1 ) / stride, stride, scratch.Base() );
 		}
-
-		stepSize >>= 1;
+		else
+		{
+			InsertTranslucentRun( pEntities, dists, ( nEntities + 3 ) / 4, 4 );
+			InsertTranslucentRun( pEntities, dists, ( nEntities + 1 ) / 2, 2 );
+			InsertTranslucentRun( pEntities, dists, nEntities, 1 );
+		}
 	}
+	if ( dists != localDepths )
+		stackfree( dists );
 }
 
 

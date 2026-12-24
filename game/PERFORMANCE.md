@@ -16,3 +16,23 @@ Run `python3 game/externaltests/paint_perf.py` from the repository root with Pyt
 The queue workload removes every queued handle in shuffled order. Ordinary rendering often drains the queue without any individual removals. The benchmark excludes tree traversal, model drawing, GPU time, networking and physics. Small batches can be slower. The 128-entry and eight-radius cutoffs are tuning choices for synthetic data.
 
 For end-to-end validation, rebuild both modules with a compatible Source toolchain. Compare the same recorded views and input on both builds, including overlapping paint colors, tractor beams, a room without paint, split-screen views and level transitions. Measure frame-time percentiles, server tick time and actual queue sizes alongside the paint and leaf-system profiler scopes.
+
+## Translucent sorting and paint packets
+
+Run `python3 game/externaltests/render_packet_perf.py` to compare the new loops with the algorithms in a43d5bd. The harness extracts the current production functions and supplies simplified render entries, math, brush pointers and containers. It checks the full draw order and the exact packet sizes and center coordinates. Set `CXXFLAGS="-O1 -fsanitize=address,undefined"` to run with sanitizers.
+
+The client sorts translucent entries **per BSP leaf and view**. The old algorithm walked backwards after every swap. The replacement keeps its three stable passes over strides 4, 2 and 1 so equal-depth objects draw in the same order. Already ordered input skips sorting. Small runs use insertion sort. Larger finite inputs use merge sort with one reusable half-run buffer, which grows beyond its inline capacity above 129 entries. Nonfinite input stays on the comparison-based insertion path.
+
+The server previously scanned the remainder of a brush and type group for each outgoing PaintWorld message. It now stops at the existing payload limit and sums the packet positions in the same pass. No packet layout changes are required. Empty frames skip recipient setup.
+
+Sample median microseconds from five timed runs on the cloud CPU with g++ -O2 follow. Each workload reuses a fixed input. The sort timings include copying entries and projecting depths. Packet timings cover grouping and center calculation only.
+
+| Workload | a43d5bd | New | Ratio |
+|---|---:|---:|---:|
+| 32 random entries | 0.480 | 0.266 | 1.8× |
+| 512 random entries | 231.058 | 9.722 | 23.8× |
+| 512 ordered entries | 1.440 | 0.889 | 1.6× |
+| 2,048 mixed impacts | 3.117 | 1.758 | 1.8× |
+| 2,048 same-brush, same-type impacts | 16.918 | 1.698 | 10.0× |
+
+Large single-leaf and single-brush inputs are stress tests. Their frequency in real maps is unknown. These ratios apply to separate operations and cannot be multiplied together. In-game verification should also compare translucent surfaces at equal depths and capture PaintWorld messages at packet boundaries.
